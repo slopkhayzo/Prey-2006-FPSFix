@@ -37,8 +37,13 @@ ASI requires the expected x86 PE32 layout, retail imports and `GetGameAPI`
 export, configured hook RVAs and game-DLL prologues, one unique deprotected
 engine timing path, and the expected relationships from that path to writable
 engine globals. Object/vtable hooks perform another relationship check when
-their runtime objects appear. Any absent or ambiguous prerequisite leaves the
-plugin inert and rolls back changes already owned by it.
+their runtime objects appear. Prey extracts `base/gamex86.dll` from one of its
+`game*.pk4` archives during startup (`game00.pk4` carries an older,
+incompatible build), so the game module is validated once the engine has
+loaded it rather than from the file present before launch; an incompatible
+loaded module disables only the game-module hooks. Any absent or ambiguous
+prerequisite leaves the plugin inert and rolls back changes already owned by
+it.
 
 The fully tested baseline remains:
 
@@ -54,6 +59,16 @@ safety/ABI check, not a claim that every such variant completed the gameplay
 validation matrix.
 
 ## Current status
+
+Version `1.0.8` fixes the `[display]` settings being ignored on most launches.
+Earlier versions applied them from the first engine cvar write after the ASI
+loaded, which Prey usually never performs between reading its configuration
+and creating the renderer window; the game then kept its saved resolution and
+exclusive-fullscreen mode. Overrides are now applied from a one-shot
+`idRenderSystem::InitOpenGL` vtable hook immediately before the first window is
+created. The release also validates the loaded `gamex86.dll` instead of the
+file on disk before launch, which previously disabled the whole plugin after a
+fresh install or when a stale copy was present.
 
 Version `1.0.7` simplifies the interpolation pipeline around the stabilized
 native clock, retaining only the previous/current authoritative object and
@@ -125,7 +140,7 @@ cmake --build build-x86 --target PreyHFRBundlePackage
 ```
 
 `PreyHFRPackage` creates and verifies the plugin-only
-`build-x86/release/PreyHFR-1.0.7-windows-x86.zip`.
+`build-x86/release/PreyHFR-1.0.8-windows-x86.zip`.
 `PreyHFRBundlePackage` creates the separate `-with-loader.zip`, pins and
 checksum-verifies Ultimate ASI Loader v9.7.4, and includes its upstream license
 and provenance. Neither build downloads dependencies.

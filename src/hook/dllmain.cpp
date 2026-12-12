@@ -49,9 +49,8 @@ using ControllingVehicleFn = bool(__thiscall*)(const void*);
 using DirectInputCreateAFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, void**, void*);
 using DirectInputCreateDeviceFn = HRESULT(WINAPI*)(void*, REFGUID, void**, void*);
 using DirectInputGetDeviceDataFn = HRESULT(WINAPI*)(void*, DWORD, void*, DWORD*, DWORD);
-using SetCVarStringFn = void(__thiscall*)(void*, const char*, const char*, int);
-using SetCVarBoolFn = void(__thiscall*)(void*, const char*, bool, int);
 using SetCVarIntegerFn = void(__thiscall*)(void*, const char*, int, int);
+using RenderSystemInitOpenGLFn = void(__thiscall*)(void*);
 using CreateWaitableTimerAFn = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL,
                                                LPCSTR);
 using SetWaitableTimerFn = BOOL(WINAPI*)(HANDLE, const LARGE_INTEGER*, LONG,
@@ -65,6 +64,7 @@ using preyhfr::kCalculateRenderViewPrologue;
 using preyhfr::kCalculateRenderViewRva;
 using preyhfr::kClearEntityDefDynamicModelPrologue;
 using preyhfr::kClearEntityDefDynamicModelRva;
+using preyhfr::kCvarSystemPointerRva;
 using preyhfr::kCvarSystemVtableRva;
 using preyhfr::kDetermineViewAnglesPrologue;
 using preyhfr::kDetermineViewAnglesRva;
@@ -72,12 +72,13 @@ using preyhfr::kGameRenderWorldPointerRva;
 using preyhfr::kGetDirectUsercmdRva;
 using preyhfr::kMouseMoveRva;
 using preyhfr::kPitchCvarPointerRva;
+using preyhfr::kRenderSystemInitOpenGLRva;
+using preyhfr::kRenderSystemInitOpenGLSlot;
+using preyhfr::kRenderSystemVtableRva;
 using preyhfr::kRunGameTicRvaBegin;
 using preyhfr::kRunGameTicRvaEnd;
 using preyhfr::kSensitivityCvarPointerRva;
-using preyhfr::kSetCVarBoolRva;
 using preyhfr::kSetCVarIntegerRva;
-using preyhfr::kSetCVarStringRva;
 using preyhfr::kSingleViewPrologue;
 using preyhfr::kSingleViewRva;
 using preyhfr::kSmoothCvarPointerRva;
@@ -154,19 +155,25 @@ bool g_probeMode = false;
 std::atomic<bool> g_patchActive{false};
 std::atomic<bool> g_initializationComplete{false};
 preyhfr::WaitGatePatch g_waitGatePatch;
-void** g_setCVarStringSlot = nullptr;
-void** g_setCVarBoolSlot = nullptr;
-void** g_setCVarIntegerSlot = nullptr;
-SetCVarStringFn g_originalSetCVarString = nullptr;
-SetCVarBoolFn g_originalSetCVarBool = nullptr;
+void** g_initOpenGLSlot = nullptr;
+RenderSystemInitOpenGLFn g_originalInitOpenGL = nullptr;
 SetCVarIntegerFn g_originalSetCVarInteger = nullptr;
-// 0 = waiting, 1 = applying, 2 = applied, 3 = first presentation was too early.
+// 0 = waiting, 1 = applying, 2 = applied, 3 = first presentation was too early,
+// 4 = the live idCVarSystem instance failed validation, 5 = timed out.
 std::atomic<int> g_displayOverrideStartupState{0};
 // 0 = pending, 1 = every supported retail file validated, 2 = rejected.
 std::atomic<int> g_retailValidationState{0};
 HANDLE g_retailValidationEvent = nullptr;
 std::atomic<std::uintptr_t> g_comTicNumberAddress{0};
-bool g_displayCvarHooksInstalled = false;
+bool g_displayOverrideHookInstalled = false;
+// The engine re-extracts base/gamex86.dll from a game*.pk4 during startup,
+// so the file present before launch is not authoritative. Game-module hooks
+// validate the module that is actually loaded, keyed by its mapped identity.
+preyhfr::CompatibilityRequirements g_gameModuleRequirements;
+const std::uint8_t* g_gameModuleIdentityBase = nullptr;
+DWORD g_gameModuleIdentityTimestamp = 0;
+DWORD g_gameModuleIdentitySize = 0;
+bool g_gameModuleValidated = false;
 std::optional<int> g_requestedMode;
 std::optional<int> g_requestedFullscreen;
 std::optional<int> g_requestedSwapInterval;
@@ -1024,12 +1031,19 @@ void TryApplyBorderlessWindow(HDC deviceContext, bool requireVisible = true,
         monitorHeight - clientHeight <= kMaximumDecoratedClamp;
     if (!requestedDesktopSize || !plausibleDecoratedClient) {
         if (!g_borderlessWindow.failureLogged) {
-            char buffer[320]{};
+            // A client exactly matching a monitor of a different size means
+            // the game changed the display mode for exclusive fullscreen.
+            const bool exclusiveModeChange = !requestedDesktopSize &&
+                clientWidth == monitorWidth && clientHeight == monitorHeight;
+            char buffer[400]{};
             const int length = _snprintf_s(
                 buffer, sizeof(buffer), _TRUNCATE,
-                "error: borderless requires a desktop-sized renderer; requested=%ux%u client=%dx%d monitor=%dx%d\r\n",
+                "error: borderless requires a desktop-sized renderer; requested=%ux%u client=%dx%d monitor=%dx%d%s\r\n",
                 g_requestedRenderWidth, g_requestedRenderHeight,
-                clientWidth, clientHeight, monitorWidth, monitorHeight);
+                clientWidth, clientHeight, monitorWidth, monitorHeight,
+                exclusiveModeChange
+                    ? "; the game is using exclusive fullscreen and changed the display mode"
+                    : "");
             if (length > 0) {
                 Log(std::string(buffer, static_cast<std::size_t>(length)));
             }
@@ -4112,23 +4126,18 @@ bool WriteVtableSlot(void** slot, void* value) {
     return *slot == value;
 }
 
-std::optional<int> RequestedCvarInteger(const char* name) {
-    if (name == nullptr) return std::nullopt;
-    if (_stricmp(name, "r_mode") == 0) return g_requestedMode;
-    if (_stricmp(name, "r_fullscreen") == 0) return g_requestedFullscreen;
-    if (_stricmp(name, "r_swapInterval") == 0) {
-        return g_requestedSwapInterval;
-    }
-    if (_stricmp(name, "r_customWidth") == 0) {
-        return g_requestedCustomWidth;
-    }
-    if (_stricmp(name, "r_customHeight") == 0) {
-        return g_requestedCustomHeight;
-    }
-    return std::nullopt;
+bool AnyRendererCvarOverrideRequested() {
+    return g_requestedMode || g_requestedFullscreen ||
+           g_requestedSwapInterval || g_requestedCustomWidth ||
+           g_requestedCustomHeight;
 }
 
-void ApplyDisplayOverrides(void* cvarSystem) {
+// Runs on the engine thread immediately before idRenderSystem::InitOpenGL
+// reads r_mode, r_customWidth/Height, and r_fullscreen to create the first
+// renderer window. Archived configs and machine-spec detection have already
+// been executed at this point, so the requested values cannot be overwritten
+// before they are consumed.
+void ApplyDisplayOverrides() {
     int validationState =
         g_retailValidationState.load(std::memory_order_acquire);
     if (validationState == 0 && g_retailValidationEvent != nullptr) {
@@ -4144,6 +4153,20 @@ void ApplyDisplayOverrides(void* cvarSystem) {
             std::memory_order_acquire)) {
         return;
     }
+    auto* executable =
+        reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+    void* cvarSystem = nullptr;
+    if (executable != nullptr &&
+        IsReadableRange(executable + kCvarSystemPointerRva, sizeof(void*))) {
+        cvarSystem =
+            *reinterpret_cast<void**>(executable + kCvarSystemPointerRva);
+    }
+    if (cvarSystem == nullptr || !IsReadableRange(cvarSystem, sizeof(void*)) ||
+        *static_cast<void**>(cvarSystem) !=
+            executable + kCvarSystemVtableRva) {
+        g_displayOverrideStartupState.store(4, std::memory_order_release);
+        return;
+    }
     const auto set = [cvarSystem](const char* name,
                                   const std::optional<int>& value) {
         if (value) g_originalSetCVarInteger(cvarSystem, name, *value, 0);
@@ -4154,52 +4177,17 @@ void ApplyDisplayOverrides(void* cvarSystem) {
     set("r_fullscreen", g_requestedFullscreen);
     set("r_swapInterval", g_requestedSwapInterval);
     g_displayOverrideStartupState.store(2, std::memory_order_release);
-    Log("display: renderer cvar overrides applied on the engine thread\r\n");
+    Log("display: renderer cvar overrides applied before renderer "
+        "initialization\r\n");
 }
 
-void __fastcall HookedSetCVarString(void* self, void*, const char* name,
-                                    const char* value, int flags) {
-    ApplyDisplayOverrides(self);
-    char replacement[24]{};
-    if (g_retailValidationState.load(std::memory_order_acquire) == 1 &&
-        g_displayOverrideStartupState.load(std::memory_order_acquire) != 3) {
-        if (const auto requested = RequestedCvarInteger(name)) {
-            _snprintf_s(replacement, sizeof(replacement), _TRUNCATE, "%d",
-                        *requested);
-            value = replacement;
-        }
-    }
-    g_originalSetCVarString(self, name, value, flags);
+void __fastcall HookedRenderSystemInitOpenGL(void* self, void*) {
+    ApplyDisplayOverrides();
+    g_originalInitOpenGL(self);
 }
 
-void __fastcall HookedSetCVarBool(void* self, void*, const char* name,
-                                  bool value, int flags) {
-    ApplyDisplayOverrides(self);
-    if (g_retailValidationState.load(std::memory_order_acquire) == 1 &&
-        g_displayOverrideStartupState.load(std::memory_order_acquire) != 3) {
-        if (const auto requested = RequestedCvarInteger(name)) {
-            value = *requested != 0;
-        }
-    }
-    g_originalSetCVarBool(self, name, value, flags);
-}
-
-void __fastcall HookedSetCVarInteger(void* self, void*, const char* name,
-                                     int value, int flags) {
-    ApplyDisplayOverrides(self);
-    if (g_retailValidationState.load(std::memory_order_acquire) == 1 &&
-        g_displayOverrideStartupState.load(std::memory_order_acquire) != 3) {
-        if (const auto requested = RequestedCvarInteger(name)) value = *requested;
-    }
-    g_originalSetCVarInteger(self, name, value, flags);
-}
-
-bool InstallDisplayCvarHooks(DWORD timeoutMilliseconds, std::string& error) {
-    if (!g_requestedMode && !g_requestedFullscreen &&
-        !g_requestedSwapInterval && !g_requestedCustomWidth &&
-        !g_requestedCustomHeight) {
-        return true;
-    }
+bool InstallDisplayOverrideHook(DWORD timeoutMilliseconds, std::string& error) {
+    if (!AnyRendererCvarOverrideRequested()) return true;
 
     auto* executable =
         reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
@@ -4207,92 +4195,144 @@ bool InstallDisplayCvarHooks(DWORD timeoutMilliseconds, std::string& error) {
         error = "the main executable module is unavailable";
         return false;
     }
-    auto** vtable =
+    auto** cvarVtable =
         reinterpret_cast<void**>(executable + kCvarSystemVtableRva);
+    auto** renderVtable =
+        reinterpret_cast<void**>(executable + kRenderSystemVtableRva);
+    void* const expectedSetCVarInteger = executable + kSetCVarIntegerRva;
+    void* const expectedInitOpenGL = executable + kRenderSystemInitOpenGLRva;
     const ULONGLONG deadline = GetTickCount64() + timeoutMilliseconds;
-    while (!IsReadableRange(vtable, 9 * sizeof(void*)) ||
-           vtable[6] != executable + kSetCVarStringRva ||
-           vtable[7] != executable + kSetCVarBoolRva ||
-           vtable[8] != executable + kSetCVarIntegerRva) {
+    while (!IsReadableRange(cvarVtable, 9 * sizeof(void*)) ||
+           cvarVtable[8] != expectedSetCVarInteger ||
+           !IsReadableRange(renderVtable, (kRenderSystemInitOpenGLSlot + 1) *
+                                              sizeof(void*)) ||
+           renderVtable[kRenderSystemInitOpenGLSlot] != expectedInitOpenGL) {
         if (GetTickCount64() >= deadline) {
-            error = "the validated static idCVarSystem vtable did not appear before timeout";
+            error = "the validated idCVarSystem and idRenderSystem vtables did not appear before timeout";
             return false;
         }
         Sleep(1);
     }
-    g_setCVarStringSlot = &vtable[6];
-    g_setCVarBoolSlot = &vtable[7];
-    g_setCVarIntegerSlot = &vtable[8];
-    g_originalSetCVarString =
-        reinterpret_cast<SetCVarStringFn>(*g_setCVarStringSlot);
-    g_originalSetCVarBool =
-        reinterpret_cast<SetCVarBoolFn>(*g_setCVarBoolSlot);
     g_originalSetCVarInteger =
-        reinterpret_cast<SetCVarIntegerFn>(*g_setCVarIntegerSlot);
-    if (g_originalSetCVarString == nullptr || g_originalSetCVarBool == nullptr ||
-        g_originalSetCVarInteger == nullptr) {
-        error = "the validated idCVarSystem vtable has null setter slots";
+        reinterpret_cast<SetCVarIntegerFn>(cvarVtable[8]);
+    g_initOpenGLSlot = &renderVtable[kRenderSystemInitOpenGLSlot];
+    g_originalInitOpenGL =
+        reinterpret_cast<RenderSystemInitOpenGLFn>(*g_initOpenGLSlot);
+    if (!WriteVtableSlot(g_initOpenGLSlot,
+                         reinterpret_cast<void*>(
+                             &HookedRenderSystemInitOpenGL))) {
+        error = "the idRenderSystem::InitOpenGL vtable slot could not be patched";
         return false;
     }
-    const bool stringInstalled = WriteVtableSlot(
-        g_setCVarStringSlot, reinterpret_cast<void*>(&HookedSetCVarString));
-    const bool boolInstalled = stringInstalled &&
-        WriteVtableSlot(g_setCVarBoolSlot,
-                        reinterpret_cast<void*>(&HookedSetCVarBool));
-    const bool integerInstalled = boolInstalled &&
-        WriteVtableSlot(g_setCVarIntegerSlot,
-                        reinterpret_cast<void*>(&HookedSetCVarInteger));
-    if (!integerInstalled) {
-        if (boolInstalled) {
-            WriteVtableSlot(g_setCVarBoolSlot,
-                            reinterpret_cast<void*>(g_originalSetCVarBool));
-        }
-        if (stringInstalled) {
-            WriteVtableSlot(g_setCVarStringSlot,
-                            reinterpret_cast<void*>(g_originalSetCVarString));
-        }
-        error = "one or more idCVarSystem vtable slots could not be patched";
-        return false;
-    }
-    g_displayCvarHooksInstalled = true;
-    Log("display: validated static idCVarSystem hooks installed\r\n");
+    g_displayOverrideHookInstalled = true;
+    Log("display: validated idRenderSystem::InitOpenGL hook installed\r\n");
     return true;
 }
 
+// The executable is protected and unpacked after the ASI installs its first
+// hooks. Re-check the slot once the unpacked image has been validated so an
+// unpacker rewrite cannot silently discard the display hook.
+void EnsureDisplayOverrideHookPresent() {
+    if (!g_displayOverrideHookInstalled || g_initOpenGLSlot == nullptr) return;
+    if (g_displayOverrideStartupState.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    void* const hook = reinterpret_cast<void*>(&HookedRenderSystemInitOpenGL);
+    if (*g_initOpenGLSlot == hook) return;
+    if (*g_initOpenGLSlot == reinterpret_cast<void*>(g_originalInitOpenGL) &&
+        WriteVtableSlot(g_initOpenGLSlot, hook)) {
+        Log("display: idRenderSystem::InitOpenGL hook re-applied after "
+            "executable unpacking\r\n");
+        return;
+    }
+    Log("warning: idRenderSystem::InitOpenGL vtable slot changed after "
+        "installation\r\n");
+}
+
 bool WaitForDisplayOverrides(DWORD timeoutMilliseconds, std::string& error) {
-    if (!g_displayCvarHooksInstalled) return true;
+    if (!g_displayOverrideHookInstalled) return true;
     const ULONGLONG deadline = GetTickCount64() + timeoutMilliseconds;
     do {
         const int state =
             g_displayOverrideStartupState.load(std::memory_order_acquire);
         if (state == 2) return true;
         if (state == 3) {
-            error = "the first presentation occurred before renderer cvar overrides began; the ASI loader invoked PreyHFR too late";
+            error = "the renderer started before PreyHFR's InitOpenGL hook took effect; the ASI loader invoked PreyHFR too late";
             return false;
         }
+        if (state == 4) {
+            error = "the live idCVarSystem instance did not match the validated layout";
+            return false;
+        }
+        if (GetTickCount64() >= deadline) {
+            // Claim the state so the engine thread cannot begin applying
+            // overrides while the caller disables them.
+            int waiting = 0;
+            if (g_displayOverrideStartupState.compare_exchange_strong(
+                    waiting, 5, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                error = "the engine did not initialize its renderer before timeout";
+                return false;
+            }
+        }
         Sleep(1);
-    } while (GetTickCount64() < deadline);
-    error = "the engine did not consume renderer cvars before timeout";
-    return false;
+    } while (true);
 }
 
-bool RestoreDisplayCvarHooks() {
-    if (!g_displayCvarHooksInstalled) return true;
-    const auto restore = [](void** slot, void* hook, void* original) {
-        if (slot == nullptr) return false;
-        if (*slot == original) return true;
-        return *slot == hook && WriteVtableSlot(slot, original);
-    };
-    const bool integerRestored = restore(
-        g_setCVarIntegerSlot, reinterpret_cast<void*>(&HookedSetCVarInteger),
-        reinterpret_cast<void*>(g_originalSetCVarInteger));
-    const bool boolRestored = restore(
-        g_setCVarBoolSlot, reinterpret_cast<void*>(&HookedSetCVarBool),
-        reinterpret_cast<void*>(g_originalSetCVarBool));
-    const bool stringRestored = restore(
-        g_setCVarStringSlot, reinterpret_cast<void*>(&HookedSetCVarString),
-        reinterpret_cast<void*>(g_originalSetCVarString));
-    return integerRestored && boolRestored && stringRestored;
+// Returns the loaded gamex86.dll only after its backing file passed the same
+// structural validation that the executable receives. Prey's game00.pk4 ships
+// an older, incompatible game module, so a stale or missing base/gamex86.dll
+// before launch says nothing about the module that the engine finally loads.
+std::uint8_t* ValidatedGameModule() {
+    const HMODULE handle = GetModuleHandleW(L"gamex86.dll");
+    if (handle == nullptr) return nullptr;
+    auto* module = reinterpret_cast<std::uint8_t*>(handle);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    const auto* nt =
+        reinterpret_cast<const IMAGE_NT_HEADERS32*>(module + dos->e_lfanew);
+    const DWORD timestamp = nt->FileHeader.TimeDateStamp;
+    const DWORD imageSize = nt->OptionalHeader.SizeOfImage;
+    if (module == g_gameModuleIdentityBase &&
+        timestamp == g_gameModuleIdentityTimestamp &&
+        imageSize == g_gameModuleIdentitySize) {
+        return g_gameModuleValidated ? module : nullptr;
+    }
+    g_gameModuleIdentityBase = module;
+    g_gameModuleIdentityTimestamp = timestamp;
+    g_gameModuleIdentitySize = imageSize;
+    std::string error;
+    const auto path = preyhfr::ModulePath(handle);
+    g_gameModuleValidated =
+        path.has_value() &&
+        preyhfr::ValidateGameModuleLayout(*path, g_gameModuleRequirements,
+                                          error);
+    if (!path) error = "the loaded module path is unavailable";
+    char buffer[160]{};
+    _snprintf_s(buffer, sizeof(buffer), _TRUNCATE,
+                " (PE timestamp 0x%08lx, image size 0x%08lx)",
+                static_cast<unsigned long>(timestamp),
+                static_cast<unsigned long>(imageSize));
+    if (g_gameModuleValidated) {
+        Log(std::string("game_module: loaded gamex86.dll layout validated") +
+            buffer + "\r\n");
+    } else {
+        Log(std::string("error: loaded gamex86.dll is not the supported "
+                        "Prey 1.4 game module") +
+            buffer + ": " + error +
+            "; game-module hooks (camera, mouse, and entity interpolation) "
+            "disabled\r\n");
+    }
+    return g_gameModuleValidated ? module : nullptr;
+}
+
+bool RestoreDisplayOverrideHook() {
+    if (!g_displayOverrideHookInstalled) return true;
+    if (g_initOpenGLSlot == nullptr) return false;
+    void* const original = reinterpret_cast<void*>(g_originalInitOpenGL);
+    if (*g_initOpenGLSlot == original) return true;
+    return *g_initOpenGLSlot ==
+               reinterpret_cast<void*>(&HookedRenderSystemInitOpenGL) &&
+           WriteVtableSlot(g_initOpenGLSlot, original);
 }
 
 void DisableConfiguredRendererCvarOverrides() {
@@ -4673,7 +4713,7 @@ void TryInstallRenderEntityHooks() {
                 "executable RVA 0x000df3e0\r\n");
         }
     }
-    auto* gameModule = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(L"gamex86.dll"));
+    auto* gameModule = ValidatedGameModule();
     if (gameModule == nullptr) return;
     void* renderWorld = *reinterpret_cast<void**>(
         gameModule + kGameRenderWorldPointerRva);
@@ -4736,8 +4776,7 @@ void TryInstallDetermineViewAnglesHook() {
         g_determineViewAnglesHookState != 0) {
         return;
     }
-    auto* gameModule =
-        reinterpret_cast<std::uint8_t*>(GetModuleHandleW(L"gamex86.dll"));
+    auto* gameModule = ValidatedGameModule();
     if (gameModule == nullptr) return;
 
     auto* target = gameModule + kDetermineViewAnglesRva;
@@ -4820,8 +4859,7 @@ void TryInstallCalculateRenderViewHook() {
         g_calculateRenderViewHookState != 0) {
         return;
     }
-    auto* gameModule =
-        reinterpret_cast<std::uint8_t*>(GetModuleHandleW(L"gamex86.dll"));
+    auto* gameModule = ValidatedGameModule();
     if (gameModule == nullptr) return;
 
     auto* target = gameModule + kCalculateRenderViewRva;
@@ -4907,7 +4945,7 @@ void TryInstallViewHook() {
     if ((!g_viewLoggingRequested && !g_cameraInterpolationRequested &&
          !g_mouseInterpolationRequested) ||
         g_viewHookState != 0) return;
-    auto* gameModule = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(L"gamex86.dll"));
+    auto* gameModule = ValidatedGameModule();
     if (gameModule == nullptr) return;
 
     auto* target = gameModule + kSingleViewRva;
@@ -5932,22 +5970,18 @@ DWORD WINAPI BootstrapAsi(LPVOID) {
         return 1;
     }
     const auto compatibility = CompatibilityForConfig(config);
-    const fs::path gameDllPath =
-        executablePath->parent_path() / L"base" / L"gamex86.dll";
     if (!preyhfr::ValidateExecutableLayout(*executablePath, compatibility,
                                            error)) {
         LogBootstrapFailure("host compatibility", error);
         g_initializationComplete.store(true, std::memory_order_release);
         return 1;
     }
-    if (!preyhfr::ValidateGameModuleLayout(gameDllPath, compatibility,
-                                           error)) {
-        LogBootstrapFailure("game-module compatibility", error);
-        g_initializationComplete.store(true, std::memory_order_release);
-        return 1;
-    }
-    Log("bootstrap: x86 PE layouts, required imports, exports, and configured "
-        "hook locations validated\r\n");
+    // base/gamex86.dll is re-extracted by the engine from a game*.pk4 during
+    // startup, so it is validated once the engine has actually loaded it.
+    g_gameModuleRequirements = compatibility;
+    Log("bootstrap: x86 executable layout, required imports, and configured "
+        "hook locations validated; game module is validated when the engine "
+        "loads it\r\n");
     ConfigureFromConfig(config);
     g_retailValidationState.store(0, std::memory_order_release);
     g_retailValidationEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -5958,9 +5992,9 @@ DWORD WINAPI BootstrapAsi(LPVOID) {
         return 1;
     }
 
-    bool displayHooksAvailable = InstallDisplayCvarHooks(30'000, error);
+    bool displayHooksAvailable = InstallDisplayOverrideHook(30'000, error);
     if (!displayHooksAvailable) {
-        Log("warning: display cvar overrides unavailable: " + error +
+        Log("warning: display overrides unavailable: " + error +
             "; continuing with game-configured display settings\r\n");
         DisableConfiguredRendererCvarOverrides();
     }
@@ -5975,8 +6009,8 @@ DWORD WINAPI BootstrapAsi(LPVOID) {
     }
     Log("bootstrap: early hooks installed in inactive state\r\n");
 
-    // A hooked engine cvar write waits on this event while the protected main
-    // image is unpacked and its live timing path is structurally validated.
+    // The hooked renderer initialization waits on this event while the
+    // protected main image is unpacked and its live timing path is validated.
     // No early hook is active until the complete compatibility gate succeeds.
     preyhfr::WaitGateResult waitGate;
     if (!g_waitGatePatch.WaitAndApply(30'000, waitGate, error)) {
@@ -6001,15 +6035,24 @@ DWORD WINAPI BootstrapAsi(LPVOID) {
     Log("bootstrap: deprotected timing signature and referenced engine globals "
         "validated\r\n");
 
-    if (displayHooksAvailable && !WaitForDisplayOverrides(30'000, error)) {
-        const bool restored = RestoreDisplayCvarHooks();
-        Log("warning: display cvar override timing unavailable: " + error +
-            (restored ? "; cvar hooks restored" :
-                        "; one or more cvar hooks could not be restored") +
-            (g_borderlessRequested
-                 ? "; continuing with game-configured renderer settings and runtime borderless styling\r\n"
-                 : "; continuing with game-configured display settings\r\n"));
-        DisableConfiguredRendererCvarOverrides();
+    if (displayHooksAvailable) {
+        EnsureDisplayOverrideHookPresent();
+        const bool applied = WaitForDisplayOverrides(30'000, error);
+        // The override is one-shot: later in-game video changes and
+        // vid_restart are left to the engine.
+        const bool restored = RestoreDisplayOverrideHook();
+        if (!applied) {
+            Log("warning: display override timing unavailable: " + error +
+                (restored ? "; renderer hook restored" :
+                            "; the renderer hook could not be restored") +
+                (g_borderlessRequested
+                     ? "; continuing with game-configured renderer settings; borderless styling applies only if the game runs windowed at the desktop resolution\r\n"
+                     : "; continuing with game-configured display settings\r\n"));
+            DisableConfiguredRendererCvarOverrides();
+        } else if (!restored) {
+            Log("warning: the renderer hook could not be restored after "
+                "applying display overrides\r\n");
+        }
     }
 
     g_comTicNumberAddress.store(waitGate.comTicAddress,
@@ -6048,9 +6091,9 @@ void Shutdown() {
         if (*slot == original) return true;
         return *slot == hook && WriteVtableSlot(slot, original);
     };
-    bool displayCvarHooksRestored = false;
-    if (g_displayCvarHooksInstalled) {
-        displayCvarHooksRestored = RestoreDisplayCvarHooks();
+    bool displayOverrideHookRestored = false;
+    if (g_displayOverrideHookInstalled) {
+        displayOverrideHookRestored = RestoreDisplayOverrideHook();
     }
     bool renderEntityHooksRestored = false;
     if (g_renderEntityHookState == 1) {
@@ -6357,10 +6400,10 @@ void Shutdown() {
             Log(g_interpolationTraceBuffer);
             g_interpolationTraceBuffer.clear();
         }
-        if (g_displayCvarHooksInstalled) {
-            Log(displayCvarHooksRestored
-                    ? "display: idCVarSystem override hooks restored\r\n"
-                    : "warning: display cvar hooks were not restored\r\n");
+        if (g_displayOverrideHookInstalled) {
+            Log(displayOverrideHookRestored
+                    ? "display: idRenderSystem::InitOpenGL hook restored\r\n"
+                    : "warning: display InitOpenGL hook was not restored\r\n");
         }
         if (g_viewModelInterpolationRequested || g_worldInterpolationRequested ||
             g_viewModelAnimationInterpolationRequested ||

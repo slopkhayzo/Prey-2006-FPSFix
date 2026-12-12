@@ -1,4 +1,4 @@
-PreyHFR 1.0.7
+PreyHFR 1.0.8
 ===============
 
 PreyHFR is an unofficial 32-bit ASI high-frame-rate fix for the Windows Steam
@@ -6,6 +6,22 @@ release of Prey (2006) version 1.4. It lets the game present at modern refresh
 rates while keeping gameplay at its original speed.
 
 No original game files are replaced or modified.
+
+
+WHAT'S NEW IN 1.0.8
+-------------------
+
+- Fixes the [display] settings (resolution, borderless, windowed/exclusive,
+  V-Sync) being ignored on most launches. PreyHFR previously relied on the
+  game happening to change a setting at the right moment; it now applies the
+  display settings directly when the game creates its window, so they take
+  precedence over the game's own saved video settings.
+- Fixes PreyHFR switching itself off when base\gamex86.dll was missing (for
+  example right after a fresh install) or stale. Prey re-extracts that file
+  from its game PK4 archives at startup, so PreyHFR now validates the game
+  module that is actually loaded instead of the file found before launch.
+- Clearer log messages when borderless cannot be applied because the game is
+  using exclusive fullscreen.
 
 
 WHAT'S NEW IN 1.0.7
@@ -125,7 +141,9 @@ allowlist. The plugin instead requires the expected x86 PE32 layout, retail
 imports and GetGameAPI export, configured hook locations/prologues, one unique
 deprotected engine timing path, and its verified references to writable engine
 globals. Runtime object/vtable hooks validate their expected relationships when
-the objects appear. A different file identity is accepted only when all paths
+the objects appear. Because Prey extracts base\gamex86.dll from its game
+PK4 archives at startup, the game module is validated after the engine loads
+it. A different file identity is accepted only when all paths
 needed by the enabled features remain structurally compatible. Missing or
 ambiguous prerequisites leave the plugin inert and roll back owned changes.
 

@@ -25,6 +25,13 @@ inline constexpr std::uintptr_t kCvarSystemVtableRva = 0x003af26c;
 inline constexpr std::uintptr_t kSetCVarStringRva = 0x0002db00;
 inline constexpr std::uintptr_t kSetCVarBoolRva = 0x0002db10;
 inline constexpr std::uintptr_t kSetCVarIntegerRva = 0x0002db90;
+// Statically initialized `idCVarSystem* cvarSystem` global.
+inline constexpr std::uintptr_t kCvarSystemPointerRva = 0x0043fed8;
+// idRenderSystemLocal vtable; slot 3 is InitOpenGL, the only path that
+// creates the first renderer window and reads r_mode/r_fullscreen for it.
+inline constexpr std::uintptr_t kRenderSystemVtableRva = 0x003c1a4c;
+inline constexpr std::size_t kRenderSystemInitOpenGLSlot = 3;
+inline constexpr std::uintptr_t kRenderSystemInitOpenGLRva = 0x000c39b0;
 inline constexpr std::uintptr_t kRunGameTicRvaBegin = 0x0005c670;
 inline constexpr std::uintptr_t kRunGameTicRvaEnd = 0x0005cf00;
 inline constexpr std::uintptr_t kRunGameTicUsercmdSelectionRva = 0x0005c74f;

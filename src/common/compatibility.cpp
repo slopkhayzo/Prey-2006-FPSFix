@@ -291,12 +291,19 @@ bool ValidateExecutableLayout(const std::filesystem::path& path,
         (!RequireRange(pe, static_cast<std::uint32_t>(kCvarSystemVtableRva),
                        9 * sizeof(std::uint32_t), readableData,
                        "idCVarSystem vtable", error) ||
-         !RequireRange(pe, static_cast<std::uint32_t>(kSetCVarStringRva), 1,
-                       executableCode, "SetCVarString", error) ||
-         !RequireRange(pe, static_cast<std::uint32_t>(kSetCVarBoolRva), 1,
-                       executableCode, "SetCVarBool", error) ||
          !RequireRange(pe, static_cast<std::uint32_t>(kSetCVarIntegerRva), 1,
-                       executableCode, "SetCVarInteger", error))) {
+                       executableCode, "SetCVarInteger", error) ||
+         !RequireRange(pe, static_cast<std::uint32_t>(kCvarSystemPointerRva),
+                       sizeof(std::uint32_t), writableData,
+                       "idCVarSystem pointer", error) ||
+         !RequireRange(pe, static_cast<std::uint32_t>(kRenderSystemVtableRva),
+                       (kRenderSystemInitOpenGLSlot + 1) *
+                           sizeof(std::uint32_t),
+                       readableData, "idRenderSystem vtable", error) ||
+         !RequireRange(pe,
+                       static_cast<std::uint32_t>(kRenderSystemInitOpenGLRva),
+                       1, executableCode, "idRenderSystem::InitOpenGL",
+                       error))) {
         return false;
     }
     if (requirements.mouseHooks &&
@@ -347,7 +354,7 @@ bool ValidateGameModuleLayout(const std::filesystem::path& path,
                               std::string& error) {
     const auto bytes = ReadFileBytes(path);
     if (!bytes) {
-        error = "could not read base/gamex86.dll";
+        error = "could not read the game module";
         return false;
     }
     PeFile pe(*bytes);
